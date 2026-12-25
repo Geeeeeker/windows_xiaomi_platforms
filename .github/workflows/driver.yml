@@ -31,6 +31,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:GITHUB_WORKSPACE 'work'
+          if (Test-Path $work) { Remove-Item -Recurse -Force $work }
           New-Item -ItemType Directory -Force -Path $work | Out-Null
 
           Write-Host 'Downloading raphael-drivers.zip ...'
@@ -42,20 +43,69 @@ jobs:
           Write-Host 'Downloading oldboot.wim ...'
           Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile (Join-Path $work 'oldboot.wim')
 
-          $extract = Join-Path $work 'drivers'
-          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          $extract = Join-Path $work 'drivers_extract'
           Expand-Archive -Path (Join-Path $work 'drivers.zip') -DestinationPath $extract -Force
 
-          # 检查关键目录是否存在，确认是完整包
-          $required = @('components', 'definitions')
-          foreach ($dir in $required) {
-            if (-not (Test-Path (Join-Path $extract $dir))) {
-              throw "驱动包缺少必要目录: $dir。请确认使用的是包含 components 和 definitions 的完整版 raphael-drivers.zip"
+          Write-Host 'Extracted top-level contents:'
+          Get-ChildItem $extract | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
+
+          # 自动查找 components 目录（可能是 extract\components，也可能是 extract\raphael\components）
+          $componentsDir = Get-ChildItem $extract -Directory -Recurse -Filter 'components' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $componentsDir) {
+            throw "在解压后的驱动包中找不到 components 目录。目录结构如下：`n" +
+                  ((Get-ChildItem $extract -Recurse -Depth 2 | Select-Object -ExpandProperty FullName) -join "`n")
+          }
+
+          $driverRoot = $componentsDir.Parent.FullName
+          Write-Host "Detected driver root: $driverRoot"
+
+          # 规范化到 work\drivers
+          $driversDir = Join-Path $work 'drivers'
+          New-Item -ItemType Directory -Force -Path $driversDir | Out-Null
+
+          # 复制 driverRoot 下的全部内容
+          Copy-Item -Path (Join-Path $driverRoot '*') -Destination $driversDir -Recurse -Force
+
+          # 如果 tools / definitions 在 extract 顶层而没在 driverRoot 内，也合并进去
+          foreach ($extra in @('tools', 'definitions')) {
+            $src = Join-Path $extract $extra
+            $dst = Join-Path $driversDir $extra
+            if ((Test-Path $src) -and (-not (Test-Path $dst))) {
+              Write-Host "Merging extra directory: $extra"
+              Copy-Item -Path $src -Destination $dst -Recurse -Force
             }
           }
 
-          Write-Host '驱动包结构验证通过：'
-          Get-ChildItem $extract | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
+          # 再兜底：如果 tools / definitions 在 extract 的其他层级，递归找并补到 driversDir
+          if (-not (Test-Path (Join-Path $driversDir 'definitions'))) {
+            $defFound = Get-ChildItem $extract -Directory -Recurse -Filter 'definitions' -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($defFound) {
+              Write-Host "Copying definitions from $($defFound.FullName)"
+              Copy-Item -Path $defFound.FullName -Destination (Join-Path $driversDir 'definitions') -Recurse -Force
+            }
+          }
+          if (-not (Test-Path (Join-Path $driversDir 'tools'))) {
+            $toolsFound = Get-ChildItem $extract -Directory -Recurse -Filter 'tools' -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($toolsFound) {
+              Write-Host "Copying tools from $($toolsFound.FullName)"
+              Copy-Item -Path $toolsFound.FullName -Destination (Join-Path $driversDir 'tools') -Recurse -Force
+            }
+          }
+
+          if (-not (Test-Path (Join-Path $driversDir 'components'))) {
+            throw '规范化后仍缺少 components 目录'
+          }
+
+          $raphaelXml = Join-Path $driversDir 'definitions\Desktop\ARM64\Internal\raphael.xml'
+          if (-not (Test-Path $raphaelXml)) {
+            throw "找不到定义文件: $raphaelXml"
+          }
+
+          Write-Host 'Normalized driver root contents:'
+          Get-ChildItem $driversDir | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
 
       - name: Locate DriverUpdater and definitions
         id: tools
@@ -65,35 +115,34 @@ jobs:
           $driversDir = Join-Path $env:GITHUB_WORKSPACE 'work\drivers'
 
           $raphaelXml = Join-Path $driversDir 'definitions\Desktop\ARM64\Internal\raphael.xml'
-          if (-not (Test-Path $raphaelXml)) {
-            throw "找不到 raphael.xml: $raphaelXml。请确认驱动包 definitions 目录完整。"
-          }
-          Write-Host "找到定义文件: $raphaelXml"
+          if (-not (Test-Path $raphaelXml)) { throw "找不到 raphael.xml: $raphaelXml" }
 
-          $arch = $env:PROCESSOR_ARCHITECTURE  # AMD64 on windows-2022
+          $arch = $env:PROCESSOR_ARCHITECTURE
           $duExe = Join-Path $driversDir "tools\DriverUpdater\$arch\DriverUpdater.exe"
           if (-not (Test-Path $duExe)) {
             $found = Get-ChildItem (Join-Path $driversDir 'tools\DriverUpdater') -Recurse -Filter 'DriverUpdater.exe' -ErrorAction SilentlyContinue |
               Select-Object -First 1
             if ($found) { $duExe = $found.FullName }
           }
-          if (-not (Test-Path $duExe)) {
-            throw "在驱动包内找不到 DriverUpdater.exe。请确认 tools\DriverUpdater 目录存在。"
-          }
-          Write-Host "找到 DriverUpdater: $duExe"
+          if (-not (Test-Path $duExe)) { throw '找不到 DriverUpdater.exe' }
+
+          Write-Host "Definition: $raphaelXml"
+          Write-Host "DriverUpdater: $duExe"
 
           Add-Content -Path $env:GITHUB_OUTPUT -Value "driverupdater=$duExe" -Encoding utf8
           Add-Content -Path $env:GITHUB_OUTPUT -Value "definitions=$raphaelXml" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkgroot=$driversDir" -Encoding utf8
 
       - name: Inject drivers into WIMs
         shell: pwsh
         env:
           DRIVER_UPDATER: ${{ steps.tools.outputs.driverupdater }}
           DEFINITIONS_XML: ${{ steps.tools.outputs.definitions }}
+          PKG_ROOT: ${{ steps.tools.outputs.pkgroot }}
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:GITHUB_WORKSPACE 'work'
-          $driversDir = Join-Path $work 'drivers'
+          $driversDir = $env:PKG_ROOT
 
           $targets = @(
             @{ Name = 'boot';    Wim = (Join-Path $work 'boot.wim') },
@@ -138,7 +187,6 @@ jobs:
                 }
 
                 Write-Host "Applying drivers with DriverUpdater..."
-                # 关键：工作目录设为驱动包根目录，参数完全照搬 OfflineUpdater.cmd
                 Push-Location $driversDir
                 try {
                   & $env:DRIVER_UPDATER -r . -d ".\definitions\Desktop\ARM64\Internal\raphael.xml" -p $drive 2>&1 |
@@ -196,7 +244,7 @@ jobs:
           tag_name: raphael-injected-wim-${{ github.run_number }}-${{ github.run_attempt }}
           name: Raphael Boot WIMs (Injected) ${{ github.run_number }}
           body: |
-            Drivers from `raphael-drivers.zip` injected into `boot.wim` and `oldboot.wim` using DriverUpdater with `definitions\Desktop\ARM64\Internal\raphael.xml`.
+            Drivers from `raphael-drivers.zip` injected into `boot.wim` and `oldboot.wim`.
 
             - Workflow run: ${{ github.run_number }} (attempt ${{ github.run_attempt }})
             - Commit: ${{ github.sha }}
