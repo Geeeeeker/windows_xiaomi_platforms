@@ -1,0 +1,189 @@
+name: Package Xiaomi Drivers
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Device keyword, e.g. k20pro'
+        required: false
+        default: 'k20pro'
+      release:
+        description: 'Create a GitHub Release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-2022
+    env:
+      DEVICE_KEYWORD: ${{ github.event.inputs.device || 'k20pro' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: true
+
+      # 保留原始字符编码：禁用 CRLF 转换后重新检出工作区
+      - name: Preserve original encoding
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git rm --cached -r -q .
+          git reset --hard -q
+          git status --short
+
+      # 确保 wmic 可用。windows-2022 默认自带，缺失时用 DISM 启用
+      - name: Ensure wmic is available
+        shell: pwsh
+        run: |
+          $wmic = Join-Path $env:SystemRoot 'System32\wbem\wmic.exe'
+          if (-not (Test-Path $wmic)) {
+            Write-Host 'wmic not found, enabling WMIC optional feature...'
+            dism.exe /online /enable-feature /featurename:WMIC /all /norestart | Out-Host
+          } else {
+            Write-Host "wmic found: $wmic"
+          }
+          & $wmic os get Caption,Version /value
+
+      # 查找 k20pro 相关目录并复制到 staging
+      - name: Stage driver files for K20 Pro
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          Set-Location $root
+
+          $keyword = $env:DEVICE_KEYWORD
+          if ([string]::IsNullOrWhiteSpace($keyword)) { $keyword = 'k20pro' }
+          $keyword = $keyword.ToLower()
+
+          # 兼容多种命名：k20pro、k20、raphael、Mi 9T Pro 等
+          $keywords = @($keyword, 'k20pro', 'k20', 'raphael', '9t pro', 'mi 9t') |
+            ForEach-Object { $_.ToLower() } | Select-Object -Unique
+
+          $stage = Join-Path $root 'output/stage'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exclude = @('.git', '.github', 'output', '.gitignore', '.gitattributes', 'LICENSE', 'README.md')
+
+          # 递归查找名称匹配的目录，排除 .git / output
+          $candidates = Get-ChildItem -Directory -Recurse -Force | Where-Object {
+            $_.FullName -notmatch '\\\.git(\\|$)' -and
+            $_.FullName -notmatch '\\output(\\|$)' -and
+            $exclude -notcontains $_.Name
+          } | Where-Object {
+            $n = $_.Name.ToLower()
+            $hit = $false
+            foreach ($k in $keywords) { if ($n -like "*$k*") { $hit = $true; break } }
+            $hit
+          } | Sort-Object { $_.FullName.Length }
+
+          # 去掉已被父目录覆盖的子目录
+          $selected = @()
+          foreach ($c in $candidates) {
+            $isChild = $false
+            foreach ($s in $selected) {
+              if ($c.FullName.StartsWith($s.FullName + [IO.Path]::DirectorySeparatorChar)) {
+                $isChild = $true; break
+              }
+            }
+            if (-not $isChild) { $selected += $c }
+          }
+
+          if ($selected.Count -gt 0) {
+            Write-Host "Matched device directories:"
+            $selected | ForEach-Object { Write-Host "  $($_.FullName)" }
+
+            foreach ($c in $selected) {
+              $rel = $c.FullName.Substring($root.Length).TrimStart('\')
+              $dest = Join-Path $stage $rel
+              $destParent = Split-Path $dest -Parent
+              New-Item -ItemType Directory -Force $destParent | Out-Null
+              if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+              Copy-Item -Recurse -Force $c.FullName $dest
+            }
+          } else {
+            Write-Warning 'No device directory matched; packaging the whole repository (excluding metadata).'
+            Get-ChildItem -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
+              Copy-Item -Recurse -Force $_.FullName (Join-Path $stage $_.Name)
+            }
+          }
+
+          $count = (Get-ChildItem -Recurse -File $stage | Measure-Object).Count
+          Write-Host "Staged files: $count"
+          if ($count -eq 0) { throw 'No files staged.' }
+
+      - name: Create ZIP and SHA256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          $keyword = $env:DEVICE_KEYWORD
+          if ([string]::IsNullOrWhiteSpace($keyword)) { $keyword = 'k20pro' }
+          $keyword = $keyword.ToLower()
+
+          $zipName = "xiaomi_${keyword}_drivers_$($env:GITHUB_RUN_NUMBER).zip"
+          $zipPath = Join-Path $root "output/$zipName"
+          $stage = Join-Path $root 'output/stage'
+
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+
+          Write-Host "Created: $zipPath"
+          Write-Host "SHA256:  $hash"
+          Get-ChildItem $zipPath | Select-Object Name, Length
+
+      - name: Compute release tag
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+          } else {
+            $tag = "drivers-$($env:DEVICE_KEYWORD)-$($env:GITHUB_RUN_NUMBER)"
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaomi-k20pro-drivers
+          path: |
+            output/*.zip
+            output/*.sha256
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Xiaomi K20 Pro drivers ${{ steps.version.outputs.tag }}
+          body: |
+            Xiaomi K20 Pro / Mi 9T Pro driver package.
+
+            - Device keyword: `${{ env.DEVICE_KEYWORD }}`
+            - Commit: `${{ github.sha }}`
+            - Workflow run: `${{ github.run_number }}`
+          files: |
+            output/*.zip
+            output/*.sha256
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
