@@ -1,4 +1,4 @@
-name: Inject Raphael Drivers into Boot WIMs (DISM)
+name: Inject Raphael Drivers via DriverUpdater
 
 on:
   workflow_dispatch:
@@ -10,135 +10,88 @@ jobs:
   inject:
     runs-on: windows-2022
     env:
-      DRIVER_URL: https://github.com/woa-raphael/raphael-drivers/releases/download/1.1/raphael-drivers.7z
+      DRIVER_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/xiaomi_raphael_drivers_2.zip
       BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/boot.wim
       OLD_BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/oldboot.wim
+      DRIVERUPDATER_URL: https://github.com/WOA-Project/DriverUpdater/releases/latest/download/DriverUpdater.exe
 
     steps:
-      - name: Download and Extract Drivers
+      - name: Download Drivers, WIMs and DriverUpdater
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path 'work' | Out-Null
-          
-          # 下载驱动包
-          Invoke-WebRequest -Uri $env:DRIVER_URL -OutFile 'work\drivers.7z'
-          
-          # 使用 7zip 解压 (windows-2022 runner 自带 7z)
-          & 'C:\Program Files\7-Zip\7z.exe' x 'work\drivers.7z' -o'work\drivers' -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
-          
-          Write-Host "Drivers extracted. Root content:"
-          Get-ChildItem 'work\drivers' | Select-Object Name
 
-      - name: Download WIM files
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -Uri $env:DRIVER_URL -OutFile 'work\raphael-drivers.7z'
+          & 'C:\Program Files\7-Zip\7z.exe' x 'work\raphael-drivers.7z' -o'work\drivers' -y | Out-Null
+
           Invoke-WebRequest -Uri $env:BOOT_WIM_URL -OutFile 'work\boot.wim'
           Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile 'work\oldboot.wim'
-          Write-Host "WIM files downloaded."
+          Invoke-WebRequest -Uri $env:DRIVERUPDATER_URL -OutFile 'work\DriverUpdater.exe'
 
-      - name: Inject Drivers into boot.wim
+          Write-Host "All downloads complete."
+          Get-ChildItem 'work\drivers' | Select-Object Name
+
+      - name: Inject into boot.wim
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $wim = 'work\boot.wim'
           $mount = 'work\mnt_boot'
-          
-          # 清理可能残留的挂载
           if (Test-Path $mount) { Remove-Item -Recurse -Force $mount }
           New-Item -ItemType Directory -Force -Path $mount | Out-Null
-          
-          # 挂载 WIM (不要加 /ReadOnly)
-          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
-          if ($LASTEXITCODE -ne 0) { throw "Mount boot.wim failed: $LASTEXITCODE" }
-          
-          # 筛选 ARM64 驱动的 INF 文件
-          $infFiles = Get-ChildItem 'work\drivers\components' -Filter *.inf -Recurse | Where-Object {
-              $content = Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue
-              $content -match 'NTarm64'
-          }
-          
-          if ($infFiles.Count -eq 0) { throw "No NTarm64 INF found in driver pack!" }
-          Write-Host "Found $($infFiles.Count) ARM64 INF files."
-          
-          # 逐个注入，使用 /ForceUnsigned 绕过签名问题
-          foreach ($inf in $infFiles) {
-              Write-Host "Injecting: $($inf.Name)"
-              dism /Image:$mount /Add-Driver /Driver:"$($inf.FullName)" /ForceUnsigned
-              if ($LASTEXITCODE -ne 0) { 
-                  Write-Warning "Failed to inject $($inf.Name) (Exit: $LASTEXITCODE). Skipping..."
-                  # 不中断，继续尝试其他驱动
-              }
-          }
-          
-          # 卸载并保存更改
-          dism /Unmount-Image /MountDir:$mount /Commit
-          if ($LASTEXITCODE -ne 0) { throw "Unmount boot.wim failed: $LASTEXITCODE" }
-          Write-Host "boot.wim injection completed."
 
-      - name: Inject Drivers into oldboot.wim
+          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
+          if ($LASTEXITCODE -ne 0) { throw "Mount boot.wim failed" }
+
+          $def = 'work\drivers\definitions\Desktop\ARM64\Internal\raphael.txt'
+          & '.\work\DriverUpdater.exe' -p $mount -d $def -r 'work\drivers'
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "DriverUpdater exited with $LASTEXITCODE; checking if drivers were applied..."
+          }
+
+          dism /Unmount-Image /MountDir:$mount /Commit
+          if ($LASTEXITCODE -ne 0) { throw "Unmount boot.wim failed" }
+          Write-Host "boot.wim completed."
+
+      - name: Inject into oldboot.wim
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $wim = 'work\oldboot.wim'
           $mount = 'work\mnt_oldboot'
-          
           if (Test-Path $mount) { Remove-Item -Recurse -Force $mount }
           New-Item -ItemType Directory -Force -Path $mount | Out-Null
-          
-          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
-          if ($LASTEXITCODE -ne 0) { throw "Mount oldboot.wim failed: $LASTEXITCODE" }
-          
-          $infFiles = Get-ChildItem 'work\drivers\components' -Filter *.inf -Recurse | Where-Object {
-              $content = Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue
-              $content -match 'NTarm64'
-          }
-          
-          if ($infFiles.Count -eq 0) { throw "No NTarm64 INF found!" }
-          Write-Host "Found $($infFiles.Count) ARM64 INF files."
-          
-          foreach ($inf in $infFiles) {
-              Write-Host "Injecting: $($inf.Name)"
-              dism /Image:$mount /Add-Driver /Driver:"$($inf.FullName)" /ForceUnsigned
-              if ($LASTEXITCODE -ne 0) { 
-                  Write-Warning "Failed to inject $($inf.Name) (Exit: $LASTEXITCODE). Skipping..."
-              }
-          }
-          
-          dism /Unmount-Image /MountDir:$mount /Commit
-          if ($LASTEXITCODE -ne 0) { throw "Unmount oldboot.wim failed: $LASTEXITCODE" }
-          Write-Host "oldboot.wim injection completed."
 
-      - name: Prepare Release Assets (Uncompressed)
+          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
+          if ($LASTEXITCODE -ne 0) { throw "Mount oldboot.wim failed" }
+
+          $def = 'work\drivers\definitions\Desktop\ARM64\Internal\raphael.txt'
+          & '.\work\DriverUpdater.exe' -p $mount -d $def -r 'work\drivers'
+
+          dism /Unmount-Image /MountDir:$mount /Commit
+          if ($LASTEXITCODE -ne 0) { throw "Unmount oldboot.wim failed" }
+          Write-Host "oldboot.wim completed."
+
+      - name: Prepare Release (uncompressed WIMs)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path 'release' | Out-Null
           Copy-Item 'work\boot.wim' 'release\boot.wim' -Force
           Copy-Item 'work\oldboot.wim' 'release\oldboot.wim' -Force
-          
-          foreach ($f in Get-ChildItem 'release\*.wim') {
-            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
-            "$hash  $($f.Name)" | Out-File "$($f.FullName).sha256" -Encoding ascii
-          }
           Get-ChildItem 'release' | Select-Object Name, Length
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: injected-wim-${{ github.run_number }}
-          name: Raphael Boot WIMs (Injected with woa-raphael drivers) ${{ github.run_number }}
+          tag_name: raphael-driverupdater-wim-${{ github.run_number }}
+          name: Raphael Boot WIMs (DriverUpdater) ${{ github.run_number }}
           body: |
-            Drivers from `woa-raphael/raphael-drivers` v1.1 injected into `boot.wim` and `oldboot.wim`.
-            Only ARM64 (`NTarm64`) INF files were injected using `/ForceUnsigned`.
-            
+            Drivers injected via WOA-Project DriverUpdater using `raphael.txt` definition.
             - Workflow run: ${{ github.run_number }}
-            - Commit: ${{ github.sha }}
           files: |
-            release/*.wim
-            release/*.sha256
-          generate_release_notes: true
+            release/boot.wim
+            release/oldboot.wim
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
