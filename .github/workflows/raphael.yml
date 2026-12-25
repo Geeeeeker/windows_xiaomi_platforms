@@ -1,10 +1,10 @@
-name: Package Xiaomi Drivers
+name: Package Xiaomi Raphael Drivers
 
 on:
   workflow_dispatch:
     inputs:
       device:
-        description: 'Device keyword, e.g. raphael'
+        description: 'Device codename (raphael = K20 Pro / Mi 9T Pro)'
         required: false
         default: 'raphael'
       release:
@@ -23,27 +23,26 @@ permissions:
 jobs:
   package:
     runs-on: windows-2022
+    timeout-minutes: 120
     env:
-      DEVICE_KEYWORD: ${{ github.event.inputs.device || 'k20pro' }}
+      DEVICE_CODENAME: ${{ github.event.inputs.device || 'raphael' }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          lfs: true
-
-      # 保留原始字符编码：禁用 CRLF 转换后重新检出工作区
-      - name: Preserve original encoding
+      # 必须在 checkout 之前关闭 CRLF 转换，否则 INF 等文本会被改写
+      - name: Disable CRLF conversion
         shell: pwsh
         run: |
           git config --global core.autocrlf false
           git config --global core.eol lf
-          git rm --cached -r -q .
-          git reset --hard -q
-          git status --short
+          git config --global core.safecrlf false
 
-      # 确保 wmic 可用。windows-2022 默认自带，缺失时用 DISM 启用
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          lfs: true
+
       - name: Ensure wmic is available
         shell: pwsh
         run: |
@@ -51,102 +50,139 @@ jobs:
           if (-not (Test-Path $wmic)) {
             Write-Host 'wmic not found, enabling WMIC optional feature...'
             dism.exe /online /enable-feature /featurename:WMIC /all /norestart | Out-Host
-          } else {
-            Write-Host "wmic found: $wmic"
           }
           & $wmic os get Caption,Version /value
+          & $wmic cpu get Name /value
+          if ($LASTEXITCODE -ne 0) { throw 'wmic failed' }
 
-      # 查找 k20pro 相关目录并复制到 staging
-      - name: Stage driver files for K20 Pro
+      - name: Verify Raphael submodule content
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dev = Join-Path $env:GITHUB_WORKSPACE 'components\Devices\Raphael'
+          if (-not (Test-Path $dev)) { throw "Missing device directory: $dev" }
+          $files = Get-ChildItem -Recurse -File $dev | Measure-Object
+          Write-Host "Raphael files: $($files.Count)"
+          if ($files.Count -eq 0) {
+            throw 'components/Devices/Raphael is empty - submodule was not fetched'
+          }
+
+      # 优先使用项目自带的打包脚本（会处理 INF 清理/编码/版本等）
+      - name: Package with tools/pack-raphael.cmd
+        id: pack
+        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $root = $env:GITHUB_WORKSPACE
           Set-Location $root
 
-          $keyword = $env:DEVICE_KEYWORD
-          if ([string]::IsNullOrWhiteSpace($keyword)) { $keyword = 'k20pro' }
-          $keyword = $keyword.ToLower()
+          $script = Join-Path $root "tools\pack-$($env:DEVICE_CODENAME).cmd"
+          if (-not (Test-Path $script)) { throw "Packaging script not found: $script" }
 
-          # 兼容多种命名：k20pro、k20、raphael、Mi 9T Pro 等
-          $keywords = @($keyword, 'k20pro', 'k20', 'raphael', '9t pro', 'mi 9t') |
-            ForEach-Object { $_.ToLower() } | Select-Object -Unique
+          $before = Get-ChildItem -Recurse -Filter *.zip -ErrorAction SilentlyContinue |
+            ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$before)
 
-          $stage = Join-Path $root 'output/stage'
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Write-Host "Running: $script"
+          $cmdLine = "`"$script`" < nul"
+          $out = & cmd.exe /c $cmdLine 2>&1
+          $exit = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($exit -ne 0) { throw "pack-raphael.cmd failed with exit code $exit" }
 
-          $exclude = @('.git', '.github', 'output', '.gitignore', '.gitattributes', 'LICENSE', 'README.md')
-
-          # 递归查找名称匹配的目录，排除 .git / output
-          $candidates = Get-ChildItem -Directory -Recurse -Force | Where-Object {
-            $_.FullName -notmatch '\\\.git(\\|$)' -and
-            $_.FullName -notmatch '\\output(\\|$)' -and
-            $exclude -notcontains $_.Name
-          } | Where-Object {
-            $n = $_.Name.ToLower()
-            $hit = $false
-            foreach ($k in $keywords) { if ($n -like "*$k*") { $hit = $true; break } }
-            $hit
-          } | Sort-Object { $_.FullName.Length }
-
-          # 去掉已被父目录覆盖的子目录
-          $selected = @()
-          foreach ($c in $candidates) {
-            $isChild = $false
-            foreach ($s in $selected) {
-              if ($c.FullName.StartsWith($s.FullName + [IO.Path]::DirectorySeparatorChar)) {
-                $isChild = $true; break
-              }
-            }
-            if (-not $isChild) { $selected += $c }
+          $newZips = Get-ChildItem -Recurse -Filter *.zip -ErrorAction SilentlyContinue | Where-Object {
+            -not $beforeSet.Contains("$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)")
           }
 
-          if ($selected.Count -gt 0) {
-            Write-Host "Matched device directories:"
-            $selected | ForEach-Object { Write-Host "  $($_.FullName)" }
-
-            foreach ($c in $selected) {
-              $rel = $c.FullName.Substring($root.Length).TrimStart('\')
-              $dest = Join-Path $stage $rel
-              $destParent = Split-Path $dest -Parent
-              New-Item -ItemType Directory -Force $destParent | Out-Null
-              if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-              Copy-Item -Recurse -Force $c.FullName $dest
-            }
-          } else {
-            Write-Warning 'No device directory matched; packaging the whole repository (excluding metadata).'
-            Get-ChildItem -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-              Copy-Item -Recurse -Force $_.FullName (Join-Path $stage $_.Name)
+          if ($newZips.Count -eq 0) {
+            Write-Warning 'No new zip detected; searching by name...'
+            $newZips = Get-ChildItem -Recurse -Filter *.zip -ErrorAction SilentlyContinue | Where-Object {
+              $_.Name -match $env:DEVICE_CODENAME -or $_.Name -match 'driver|bsp'
             }
           }
 
-          $count = (Get-ChildItem -Recurse -File $stage | Measure-Object).Count
-          Write-Host "Staged files: $count"
-          if ($count -eq 0) { throw 'No files staged.' }
+          if ($newZips.Count -eq 0) {
+            throw 'pack-raphael.cmd produced no zip file'
+          }
 
-      - name: Create ZIP and SHA256
+          $outDir = Join-Path $root 'output'
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $i = 0
+          foreach ($z in $newZips) {
+            $i++
+            $name = if ($i -eq 1) { $z.Name } else {
+              "{0}_{1}{2}" -f [IO.Path]::GetFileNameWithoutExtension($z.Name), $i, $z.Extension
+            }
+            Copy-Item $z.FullName (Join-Path $outDir $name) -Force
+            Write-Host "Collected: $name ($($z.Length) bytes)"
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_count=$($newZips.Count)" -Encoding utf8
+
+      # 如果 pack 脚本失败，回退为直接打包 Raphael 子模块目录
+      - name: Fallback manual packaging
+        if: steps.pack.outcome == 'failure'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $root = $env:GITHUB_WORKSPACE
-          $keyword = $env:DEVICE_KEYWORD
-          if ([string]::IsNullOrWhiteSpace($keyword)) { $keyword = 'k20pro' }
-          $keyword = $keyword.ToLower()
+          $dev = Join-Path $root 'components\Devices\Raphael'
+          if (-not (Test-Path $dev)) { throw "Missing $dev" }
 
-          $zipName = "xiaomi_${keyword}_drivers_$($env:GITHUB_RUN_NUMBER).zip"
-          $zipPath = Join-Path $root "output/$zipName"
-          $stage = Join-Path $root 'output/stage'
+          $outDir = Join-Path $root 'output'
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          $zipName = "xiaomi_raphael_drivers_$($env:GITHUB_RUN_NUMBER).zip"
+          $zipPath = Join-Path $outDir $zipName
 
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+          $sevenZip = Get-ChildItem (Join-Path $root 'tools\7zip') -Recurse -Filter 7z.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'x64|AMD64' } | Select-Object -First 1
+          if (-not $sevenZip) {
+            $sevenZip = Get-ChildItem (Join-Path $root 'tools\7zip') -Recurse -Filter 7z.exe -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+          }
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
-          "$hash  $zipName" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii
+          if ($sevenZip) {
+            Write-Host "Using 7zip: $($sevenZip.FullName)"
+            & $sevenZip.FullName a -tzip $zipPath "$dev\*" '-xr!.git' '-xr!.github' | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw '7zip failed' }
+          } else {
+            Write-Host '7zip not found, using Compress-Archive'
+            $stage = Join-Path $outDir 'stage'
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            Copy-Item -Recurse -Force "$dev\*" $stage
+            Get-ChildItem -Recurse -Force -Directory $stage -Filter .git |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -Recurse -Force -File $stage -Filter .git |
+              Remove-Item -Force -ErrorAction SilentlyContinue
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          }
 
-          Write-Host "Created: $zipPath"
-          Write-Host "SHA256:  $hash"
-          Get-ChildItem $zipPath | Select-Object Name, Length
+          if (-not (Test-Path $zipPath)) { throw "Fallback packaging failed: $zipPath not created" }
+          Write-Host "Fallback zip: $zipPath ($(Get-Item $zipPath).Length bytes)"
+
+      - name: Compute checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'output'
+          $zips = Get-ChildItem $outDir -Filter *.zip -ErrorAction SilentlyContinue
+          if (-not $zips -or $zips.Count -eq 0) { throw 'No zip files in output/' }
+          foreach ($z in $zips) {
+            $hash = (Get-FileHash $z.FullName -Algorithm SHA256).Hash
+            "$hash  $($z.Name)" | Out-File "$($z.FullName).sha256" -Encoding ascii
+            Write-Host "SHA256 $($z.Name): $hash"
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaomi-raphael-drivers
+          path: |
+            output/*.zip
+            output/*.sha256
+          if-no-files-found: error
 
       - name: Compute release tag
         id: version
@@ -155,30 +191,21 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/*') {
             $tag = $env:GITHUB_REF.Substring('refs/tags/'.Length)
           } else {
-            $tag = "drivers-$($env:DEVICE_KEYWORD)-$($env:GITHUB_RUN_NUMBER)"
+            $tag = "raphael-drivers-$($env:GITHUB_RUN_NUMBER)"
           }
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
           Write-Host "Release tag: $tag"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: xiaomi-k20pro-drivers
-          path: |
-            output/*.zip
-            output/*.sha256
-          if-no-files-found: error
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.release == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: Xiaomi K20 Pro drivers ${{ steps.version.outputs.tag }}
+          name: Xiaomi Raphael (K20 Pro / Mi 9T Pro) drivers ${{ steps.version.outputs.tag }}
           body: |
-            Xiaomi K20 Pro / Mi 9T Pro driver package.
+            Xiaomi Raphael / Redmi K20 Pro / Mi 9T Pro driver package.
 
-            - Device keyword: `${{ env.DEVICE_KEYWORD }}`
+            - Device: `${{ env.DEVICE_CODENAME }}`
             - Commit: `${{ github.sha }}`
             - Workflow run: `${{ github.run_number }}`
           files: |
