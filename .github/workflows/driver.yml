@@ -1,4 +1,4 @@
-name: Inject Raphael Drivers via DriverUpdater
+name: Inject Raphael Drivers into Boot WIMs (OfflineUpdater)
 
 on:
   workflow_dispatch:
@@ -9,89 +9,293 @@ permissions:
 jobs:
   inject:
     runs-on: windows-2022
+    timeout-minutes: 180
     env:
-      DRIVER_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/xiaomi_raphael_drivers_2.zip
+      DRIVER_ZIP_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/xiaomi_raphael_drivers_2.zip
       BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/boot.wim
       OLD_BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/oldboot.wim
-      DRIVERUPDATER_URL: https://github.com/WOA-Project/DriverUpdater/releases/latest/download/DriverUpdater.exe
+      PLATFORMS_REPO_PRIMARY: https://github.com/Geeeeeker/windows_xiaomi_platforms.git
+      PLATFORMS_REPO_FALLBACK: https://github.com/Project-Aloha/windows_xiaomi_platforms.git
 
     steps:
-      - name: Download Drivers, WIMs and DriverUpdater
+      - name: Ensure wmic is available
+        shell: pwsh
+        run: |
+          $wmic = Join-Path $env:SystemRoot 'System32\wbem\wmic.exe'
+          if (-not (Test-Path $wmic)) {
+            Write-Host 'Enabling WMIC optional feature...'
+            dism.exe /online /enable-feature /featurename:WMIC /all /norestart | Out-Host
+          }
+          & $wmic os get Caption,Version /value
+          if ($LASTEXITCODE -ne 0) { throw 'wmic unavailable' }
+
+      - name: Download driver zip and WIM files
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'work' | Out-Null
+          $work = Join-Path $env:GITHUB_WORKSPACE 'work'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
 
-          Invoke-WebRequest -Uri $env:DRIVER_URL -OutFile 'work\raphael-drivers.7z'
-          & 'C:\Program Files\7-Zip\7z.exe' x 'work\raphael-drivers.7z' -o'work\drivers' -y | Out-Null
+          Write-Host 'Downloading xiaomi_raphael_drivers_2.zip ...'
+          Invoke-WebRequest -Uri $env:DRIVER_ZIP_URL -OutFile (Join-Path $work 'drivers.zip')
 
-          Invoke-WebRequest -Uri $env:BOOT_WIM_URL -OutFile 'work\boot.wim'
-          Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile 'work\oldboot.wim'
-          Invoke-WebRequest -Uri $env:DRIVERUPDATER_URL -OutFile 'work\DriverUpdater.exe'
+          Write-Host 'Downloading boot.wim ...'
+          Invoke-WebRequest -Uri $env:BOOT_WIM_URL -OutFile (Join-Path $work 'boot.wim')
 
-          Write-Host "All downloads complete."
-          Get-ChildItem 'work\drivers' | Select-Object Name
+          Write-Host 'Downloading oldboot.wim ...'
+          Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile (Join-Path $work 'oldboot.wim')
 
-      - name: Inject into boot.wim
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $wim = 'work\boot.wim'
-          $mount = 'work\mnt_boot'
-          if (Test-Path $mount) { Remove-Item -Recurse -Force $mount }
-          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+          $extract = Join-Path $work 'drivers_extract'
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -Path (Join-Path $work 'drivers.zip') -DestinationPath $extract -Force
 
-          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
-          if ($LASTEXITCODE -ne 0) { throw "Mount boot.wim failed" }
-
-          $def = 'work\drivers\definitions\Desktop\ARM64\Internal\raphael.txt'
-          & '.\work\DriverUpdater.exe' -p $mount -d $def -r 'work\drivers'
-          if ($LASTEXITCODE -ne 0) {
-            Write-Warning "DriverUpdater exited with $LASTEXITCODE; checking if drivers were applied..."
+          # 如果 zip 内有一层顶层目录，自动提升到 work\drivers
+          $pkgRoot = $extract
+          if (-not (Test-Path (Join-Path $pkgRoot 'Drivers')) -and
+              -not (Test-Path (Join-Path $pkgRoot 'components'))) {
+            $candidate = Get-ChildItem $extract -Directory | Where-Object {
+              (Test-Path (Join-Path $_.FullName 'Drivers')) -or
+              (Test-Path (Join-Path $_.FullName 'components'))
+            } | Select-Object -First 1
+            if ($candidate) { $pkgRoot = $candidate.FullName }
           }
 
-          dism /Unmount-Image /MountDir:$mount /Commit
-          if ($LASTEXITCODE -ne 0) { throw "Unmount boot.wim failed" }
-          Write-Host "boot.wim completed."
+          $driversDir = Join-Path $work 'drivers'
+          if (Test-Path $driversDir) { Remove-Item -Recurse -Force $driversDir }
+          Move-Item $pkgRoot $driversDir
 
-      - name: Inject into oldboot.wim
+          Write-Host 'Driver package root contents:'
+          Get-ChildItem $driversDir | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
+
+      - name: Fetch definitions and DriverUpdater tools
+        id: tools
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $wim = 'work\oldboot.wim'
-          $mount = 'work\mnt_oldboot'
-          if (Test-Path $mount) { Remove-Item -Recurse -Force $mount }
-          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+          $work = Join-Path $env:GITHUB_WORKSPACE 'work'
+          $driversDir = Join-Path $work 'drivers'
 
-          dism /Mount-Image /ImageFile:$wim /Index:1 /MountDir:$mount
-          if ($LASTEXITCODE -ne 0) { throw "Mount oldboot.wim failed" }
+          $repos = @($env:PLATFORMS_REPO_PRIMARY, $env:PLATFORMS_REPO_FALLBACK)
+          $platformDir = $null
 
-          $def = 'work\drivers\definitions\Desktop\ARM64\Internal\raphael.txt'
-          & '.\work\DriverUpdater.exe' -p $mount -d $def -r 'work\drivers'
+          foreach ($repo in $repos) {
+            $dir = Join-Path $work ('platform-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
+            Write-Host "Cloning $repo ..."
+            git clone --depth 1 $repo $dir 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $dir)) {
+              $platformDir = $dir
+              break
+            }
+            Write-Warning "Clone failed: $repo"
+          }
 
-          dism /Unmount-Image /MountDir:$mount /Commit
-          if ($LASTEXITCODE -ne 0) { throw "Unmount oldboot.wim failed" }
-          Write-Host "oldboot.wim completed."
+          if (-not $platformDir) { throw 'Failed to clone platforms repository.' }
 
-      - name: Prepare Release (uncompressed WIMs)
+          # 补齐 definitions
+          $defSrc = Join-Path $platformDir 'definitions'
+          $defDst = Join-Path $driversDir 'definitions'
+          $raphaelXml = Join-Path $driversDir 'definitions\Desktop\ARM64\Internal\raphael.xml'
+
+          if (-not (Test-Path $raphaelXml)) {
+            if (-not (Test-Path $defSrc)) {
+              throw "definitions folder not found in cloned repo: $defSrc"
+            }
+            if (Test-Path $defDst) { Remove-Item -Recurse -Force $defDst }
+            Copy-Item -Recurse -Force $defSrc $defDst
+          }
+
+          if (-not (Test-Path $raphaelXml)) {
+            throw "raphael.xml still missing: $raphaelXml"
+          }
+          Write-Host "Using definition: $raphaelXml"
+
+          # 补齐 tools\DriverUpdater
+          $toolsSrc = Join-Path $platformDir 'tools\DriverUpdater'
+          $toolsDst = Join-Path $driversDir 'tools\DriverUpdater'
+          if (-not (Test-Path $toolsDst)) {
+            if (-not (Test-Path $toolsSrc)) {
+              throw "tools\\DriverUpdater not found in cloned repo: $toolsSrc"
+            }
+            New-Item -ItemType Directory -Force -Path (Split-Path $toolsDst -Parent) | Out-Null
+            Copy-Item -Recurse -Force $toolsSrc $toolsDst
+          }
+
+          $arch = $env:PROCESSOR_ARCHITECTURE
+          $du = Join-Path $driversDir "tools\DriverUpdater\$arch\DriverUpdater.exe"
+          if (-not (Test-Path $du)) {
+            $du = Join-Path $driversDir 'tools\DriverUpdater\AMD64\DriverUpdater.exe'
+          }
+          if (-not (Test-Path $du)) {
+            $found = Get-ChildItem (Join-Path $driversDir 'tools\DriverUpdater') -Recurse -Filter 'DriverUpdater.exe' |
+              Select-Object -First 1
+            if ($found) { $du = $found.FullName }
+          }
+          if (-not (Test-Path $du)) { throw 'DriverUpdater.exe not found.' }
+
+          Write-Host "DriverUpdater: $du (PROCESSOR_ARCHITECTURE=$arch)"
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "driverupdater=$du" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkgroot=$driversDir" -Encoding utf8
+
+          # 打印 raphael.xml 前若干行方便核对
+          Write-Host '--- raphael.xml (first 30 lines) ---'
+          Get-Content $raphaelXml | Select-Object -First 30 | ForEach-Object { Write-Host $_ }
+
+      - name: Inject drivers into WIMs
+        shell: pwsh
+        env:
+          DRIVER_UPDATER: ${{ steps.tools.outputs.driverupdater }}
+          PKG_ROOT: ${{ steps.tools.outputs.pkgroot }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:GITHUB_WORKSPACE 'work'
+
+          function Get-ShortPath([string]$path) {
+            try {
+              $fso = New-Object -ComObject Scripting.FileSystemObject
+              $item = if (Test-Path $path -PathType Container) { $fso.GetFolder((Resolve-Path $path).Path) } else { $fso.GetFile((Resolve-Path $path).Path) }
+              return $item.ShortPath
+            } catch {
+              return (Resolve-Path $path).Path
+            }
+          }
+
+          function Invoke-DriverUpdater([string]$driveLetter, [string]$pkgRoot, [string]$duExe) {
+            $xmlRel = 'definitions\Desktop\ARM64\Internal\raphael.xml'
+            $xmlAbs = Join-Path $pkgRoot $xmlRel
+
+            $shortRoot = Get-ShortPath $pkgRoot
+            $shortXml  = Get-ShortPath $xmlAbs
+
+            $attempts = @(
+              @{ Name = 'OfflineUpdaterFix short-path style'; Args = @('-r', $shortRoot, '-d', $shortXml, '-p', $driveLetter) },
+              @{ Name = 'OfflineUpdater relative style';     Args = @('-r', '.', '-d', ".\$xmlRel", '-p', $driveLetter) },
+              @{ Name = 'OfflineUpdater root with slash';    Args = @('-r', "$shortRoot\", '-d', "$shortRoot\$xmlRel", '-p', "$driveLetter\") }
+            )
+
+            foreach ($a in $attempts) {
+              Write-Host "DriverUpdater attempt [$($a.Name)]:"
+              Write-Host ("  {0} {1}" -f $duExe, ($a.Args -join ' '))
+
+              Push-Location $pkgRoot
+              try {
+                & $duExe @($a.Args) 2>&1 | ForEach-Object { Write-Host $_ }
+                $code = $LASTEXITCODE
+              } finally {
+                Pop-Location
+              }
+
+              Write-Host "DriverUpdater exit code: $code"
+              if ($code -eq 0) { return }
+            }
+
+            throw 'DriverUpdater failed with all argument variants.'
+          }
+
+          $targets = @(
+            @{ Name = 'boot';    Wim = (Join-Path $work 'boot.wim') },
+            @{ Name = 'oldboot'; Wim = (Join-Path $work 'oldboot.wim') }
+          )
+
+          foreach ($t in $targets) {
+            $wim = $t.Wim
+            $name = $t.Name
+
+            if (-not (Test-Path $wim)) { throw "Missing WIM: $wim" }
+
+            $info = (dism /Get-WimInfo /WimFile:"$wim") 2>&1 | Out-String
+            Write-Host $info
+
+            $indices = [regex]::Matches($info, 'Index\s*:\s*(\d+)') |
+              ForEach-Object { [int]$_.Groups[1].Value } |
+              Select-Object -Unique
+
+            if (-not $indices -or $indices.Count -eq 0) { $indices = @(1) }
+
+            foreach ($idx in $indices) {
+              $mount = Join-Path $work ("mnt_${name}_${idx}")
+              if (Test-Path $mount) { Remove-Item -Recurse -Force $mount }
+              New-Item -ItemType Directory -Force -Path $mount | Out-Null
+
+              $drive = 'X:'
+              $mounted = $false
+              $substed = $false
+
+              try {
+                Write-Host "Mounting $name.wim Index=$idx -> $mount"
+                dism /Mount-Image /ImageFile:"$wim" /Index:$idx /MountDir:"$mount"
+                if ($LASTEXITCODE -ne 0) { throw "Mount failed: $name.wim index $idx ($LASTEXITCODE)" }
+                $mounted = $true
+
+                subst.exe $drive /D 2>$null | Out-Null
+                subst.exe $drive "$mount"
+                if ($LASTEXITCODE -ne 0) { throw "subst $drive failed" }
+                $substed = $true
+
+                if (-not (Test-Path "$drive\Windows")) {
+                  throw "$drive\Windows not found after subst"
+                }
+
+                $beforeInf = @(Get-ChildItem "$drive\Windows\INF" -Filter '*.inf' -ErrorAction SilentlyContinue)
+                Write-Host "INF count before: $($beforeInf.Count)"
+
+                Invoke-DriverUpdater -driveLetter $drive -pkgRoot $env:PKG_ROOT -duExe $env:DRIVER_UPDATER
+
+                $afterInf = @(Get-ChildItem "$drive\Windows\INF" -Filter '*.inf' -ErrorAction SilentlyContinue)
+                Write-Host "INF count after:  $($afterInf.Count)"
+
+                subst.exe $drive /D | Out-Null
+                $substed = $false
+
+                Write-Host "Unmounting and committing $name.wim Index=$idx ..."
+                dism /Unmount-Image /MountDir:"$mount" /Commit
+                if ($LASTEXITCODE -ne 0) { throw "Unmount commit failed: $name.wim index $idx ($LASTEXITCODE)" }
+                $mounted = $false
+                Write-Host "$name.wim Index=$idx injection completed."
+              }
+              catch {
+                Write-Warning "Error injecting $name.wim Index=$idx : $_"
+                if ($substed) { subst.exe $drive /D | Out-Null }
+                if ($mounted) {
+                  dism /Unmount-Image /MountDir:"$mount" /Discard | Out-Host
+                }
+                throw
+              }
+            }
+          }
+
+      - name: Prepare uncompressed release assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path 'release' | Out-Null
-          Copy-Item 'work\boot.wim' 'release\boot.wim' -Force
-          Copy-Item 'work\oldboot.wim' 'release\oldboot.wim' -Force
-          Get-ChildItem 'release' | Select-Object Name, Length
+          $root = $env:GITHUB_WORKSPACE
+          $rel = Join-Path $root 'release'
+          if (Test-Path $rel) { Remove-Item -Recurse -Force $rel }
+          New-Item -ItemType Directory -Force -Path $rel | Out-Null
 
-      - name: Create Release
+          Copy-Item (Join-Path $root 'work\boot.wim') (Join-Path $rel 'boot.wim') -Force
+          Copy-Item (Join-Path $root 'work\oldboot.wim') (Join-Path $rel 'oldboot.wim') -Force
+
+          foreach ($f in Get-ChildItem $rel -Filter *.wim) {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+            "$hash  $($f.Name)" | Out-File "$($f.FullName).sha256" -Encoding ascii
+            Write-Host "$($f.Name): $($f.Length) bytes, SHA256=$hash"
+          }
+
+      - name: Create GitHub Release (uncompressed WIMs)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: raphael-driverupdater-wim-${{ github.run_number }}
-          name: Raphael Boot WIMs (DriverUpdater) ${{ github.run_number }}
+          tag_name: raphael-injected-wim-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Raphael Boot WIMs (Injected) ${{ github.run_number }}
           body: |
-            Drivers injected via WOA-Project DriverUpdater using `raphael.txt` definition.
-            - Workflow run: ${{ github.run_number }}
+            Drivers from `xiaomi_raphael_drivers_2.zip` injected into `boot.wim` and `oldboot.wim` using `DriverUpdater.exe` with `definitions\Desktop\ARM64\Internal\raphael.xml`.
+
+            - Workflow run: ${{ github.run_number }} (attempt ${{ github.run_attempt }})
+            - Commit: ${{ github.sha }}
           files: |
             release/boot.wim
             release/oldboot.wim
+            release/*.sha256
+          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
