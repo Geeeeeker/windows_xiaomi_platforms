@@ -1,4 +1,4 @@
-name: Inject Raphael Drivers into Boot WIMs (OfflineUpdater)
+name: Inject Raphael Drivers into Boot WIMs
 
 on:
   workflow_dispatch:
@@ -11,11 +11,9 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 180
     env:
-      DRIVER_ZIP_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/xiaomi_raphael_drivers_2.zip
+      DRIVER_ZIP_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/raphael-drivers.zip
       BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/boot.wim
       OLD_BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/oldboot.wim
-      PLATFORMS_REPO_PRIMARY: https://github.com/Geeeeeker/windows_xiaomi_platforms.git
-      PLATFORMS_REPO_FALLBACK: https://github.com/Project-Aloha/windows_xiaomi_platforms.git
 
     steps:
       - name: Ensure wmic is available
@@ -23,20 +21,19 @@ jobs:
         run: |
           $wmic = Join-Path $env:SystemRoot 'System32\wbem\wmic.exe'
           if (-not (Test-Path $wmic)) {
-            Write-Host 'Enabling WMIC optional feature...'
             dism.exe /online /enable-feature /featurename:WMIC /all /norestart | Out-Host
           }
           & $wmic os get Caption,Version /value
           if ($LASTEXITCODE -ne 0) { throw 'wmic unavailable' }
 
-      - name: Download driver zip and WIM files
+      - name: Download driver package and WIMs
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:GITHUB_WORKSPACE 'work'
           New-Item -ItemType Directory -Force -Path $work | Out-Null
 
-          Write-Host 'Downloading xiaomi_raphael_drivers_2.zip ...'
+          Write-Host 'Downloading raphael-drivers.zip ...'
           Invoke-WebRequest -Uri $env:DRIVER_ZIP_URL -OutFile (Join-Path $work 'drivers.zip')
 
           Write-Host 'Downloading boot.wim ...'
@@ -45,152 +42,58 @@ jobs:
           Write-Host 'Downloading oldboot.wim ...'
           Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile (Join-Path $work 'oldboot.wim')
 
-          $extract = Join-Path $work 'drivers_extract'
+          $extract = Join-Path $work 'drivers'
           if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
           Expand-Archive -Path (Join-Path $work 'drivers.zip') -DestinationPath $extract -Force
 
-          # 如果 zip 内有一层顶层目录，自动提升到 work\drivers
-          $pkgRoot = $extract
-          if (-not (Test-Path (Join-Path $pkgRoot 'Drivers')) -and
-              -not (Test-Path (Join-Path $pkgRoot 'components'))) {
-            $candidate = Get-ChildItem $extract -Directory | Where-Object {
-              (Test-Path (Join-Path $_.FullName 'Drivers')) -or
-              (Test-Path (Join-Path $_.FullName 'components'))
-            } | Select-Object -First 1
-            if ($candidate) { $pkgRoot = $candidate.FullName }
+          # 检查关键目录是否存在，确认是完整包
+          $required = @('components', 'definitions')
+          foreach ($dir in $required) {
+            if (-not (Test-Path (Join-Path $extract $dir))) {
+              throw "驱动包缺少必要目录: $dir。请确认使用的是包含 components 和 definitions 的完整版 raphael-drivers.zip"
+            }
           }
 
-          $driversDir = Join-Path $work 'drivers'
-          if (Test-Path $driversDir) { Remove-Item -Recurse -Force $driversDir }
-          Move-Item $pkgRoot $driversDir
+          Write-Host '驱动包结构验证通过：'
+          Get-ChildItem $extract | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
 
-          Write-Host 'Driver package root contents:'
-          Get-ChildItem $driversDir | Select-Object Name, Mode | Format-Table -AutoSize | Out-Host
-
-      - name: Fetch definitions and DriverUpdater tools
+      - name: Locate DriverUpdater and definitions
         id: tools
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $work = Join-Path $env:GITHUB_WORKSPACE 'work'
-          $driversDir = Join-Path $work 'drivers'
+          $driversDir = Join-Path $env:GITHUB_WORKSPACE 'work\drivers'
 
-          $repos = @($env:PLATFORMS_REPO_PRIMARY, $env:PLATFORMS_REPO_FALLBACK)
-          $platformDir = $null
-
-          foreach ($repo in $repos) {
-            $dir = Join-Path $work ('platform-' + [Guid]::NewGuid().ToString('N').Substring(0,8))
-            Write-Host "Cloning $repo ..."
-            git clone --depth 1 $repo $dir 2>&1 | ForEach-Object { Write-Host $_ }
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $dir)) {
-              $platformDir = $dir
-              break
-            }
-            Write-Warning "Clone failed: $repo"
-          }
-
-          if (-not $platformDir) { throw 'Failed to clone platforms repository.' }
-
-          # 补齐 definitions
-          $defSrc = Join-Path $platformDir 'definitions'
-          $defDst = Join-Path $driversDir 'definitions'
           $raphaelXml = Join-Path $driversDir 'definitions\Desktop\ARM64\Internal\raphael.xml'
-
           if (-not (Test-Path $raphaelXml)) {
-            if (-not (Test-Path $defSrc)) {
-              throw "definitions folder not found in cloned repo: $defSrc"
-            }
-            if (Test-Path $defDst) { Remove-Item -Recurse -Force $defDst }
-            Copy-Item -Recurse -Force $defSrc $defDst
+            throw "找不到 raphael.xml: $raphaelXml。请确认驱动包 definitions 目录完整。"
           }
+          Write-Host "找到定义文件: $raphaelXml"
 
-          if (-not (Test-Path $raphaelXml)) {
-            throw "raphael.xml still missing: $raphaelXml"
-          }
-          Write-Host "Using definition: $raphaelXml"
-
-          # 补齐 tools\DriverUpdater
-          $toolsSrc = Join-Path $platformDir 'tools\DriverUpdater'
-          $toolsDst = Join-Path $driversDir 'tools\DriverUpdater'
-          if (-not (Test-Path $toolsDst)) {
-            if (-not (Test-Path $toolsSrc)) {
-              throw "tools\\DriverUpdater not found in cloned repo: $toolsSrc"
-            }
-            New-Item -ItemType Directory -Force -Path (Split-Path $toolsDst -Parent) | Out-Null
-            Copy-Item -Recurse -Force $toolsSrc $toolsDst
-          }
-
-          $arch = $env:PROCESSOR_ARCHITECTURE
-          $du = Join-Path $driversDir "tools\DriverUpdater\$arch\DriverUpdater.exe"
-          if (-not (Test-Path $du)) {
-            $du = Join-Path $driversDir 'tools\DriverUpdater\AMD64\DriverUpdater.exe'
-          }
-          if (-not (Test-Path $du)) {
-            $found = Get-ChildItem (Join-Path $driversDir 'tools\DriverUpdater') -Recurse -Filter 'DriverUpdater.exe' |
+          $arch = $env:PROCESSOR_ARCHITECTURE  # AMD64 on windows-2022
+          $duExe = Join-Path $driversDir "tools\DriverUpdater\$arch\DriverUpdater.exe"
+          if (-not (Test-Path $duExe)) {
+            $found = Get-ChildItem (Join-Path $driversDir 'tools\DriverUpdater') -Recurse -Filter 'DriverUpdater.exe' -ErrorAction SilentlyContinue |
               Select-Object -First 1
-            if ($found) { $du = $found.FullName }
+            if ($found) { $duExe = $found.FullName }
           }
-          if (-not (Test-Path $du)) { throw 'DriverUpdater.exe not found.' }
+          if (-not (Test-Path $duExe)) {
+            throw "在驱动包内找不到 DriverUpdater.exe。请确认 tools\DriverUpdater 目录存在。"
+          }
+          Write-Host "找到 DriverUpdater: $duExe"
 
-          Write-Host "DriverUpdater: $du (PROCESSOR_ARCHITECTURE=$arch)"
-
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "driverupdater=$du" -Encoding utf8
-          Add-Content -Path $env:GITHUB_OUTPUT -Value "pkgroot=$driversDir" -Encoding utf8
-
-          # 打印 raphael.xml 前若干行方便核对
-          Write-Host '--- raphael.xml (first 30 lines) ---'
-          Get-Content $raphaelXml | Select-Object -First 30 | ForEach-Object { Write-Host $_ }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "driverupdater=$duExe" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "definitions=$raphaelXml" -Encoding utf8
 
       - name: Inject drivers into WIMs
         shell: pwsh
         env:
           DRIVER_UPDATER: ${{ steps.tools.outputs.driverupdater }}
-          PKG_ROOT: ${{ steps.tools.outputs.pkgroot }}
+          DEFINITIONS_XML: ${{ steps.tools.outputs.definitions }}
         run: |
           $ErrorActionPreference = 'Stop'
           $work = Join-Path $env:GITHUB_WORKSPACE 'work'
-
-          function Get-ShortPath([string]$path) {
-            try {
-              $fso = New-Object -ComObject Scripting.FileSystemObject
-              $item = if (Test-Path $path -PathType Container) { $fso.GetFolder((Resolve-Path $path).Path) } else { $fso.GetFile((Resolve-Path $path).Path) }
-              return $item.ShortPath
-            } catch {
-              return (Resolve-Path $path).Path
-            }
-          }
-
-          function Invoke-DriverUpdater([string]$driveLetter, [string]$pkgRoot, [string]$duExe) {
-            $xmlRel = 'definitions\Desktop\ARM64\Internal\raphael.xml'
-            $xmlAbs = Join-Path $pkgRoot $xmlRel
-
-            $shortRoot = Get-ShortPath $pkgRoot
-            $shortXml  = Get-ShortPath $xmlAbs
-
-            $attempts = @(
-              @{ Name = 'OfflineUpdaterFix short-path style'; Args = @('-r', $shortRoot, '-d', $shortXml, '-p', $driveLetter) },
-              @{ Name = 'OfflineUpdater relative style';     Args = @('-r', '.', '-d', ".\$xmlRel", '-p', $driveLetter) },
-              @{ Name = 'OfflineUpdater root with slash';    Args = @('-r', "$shortRoot\", '-d', "$shortRoot\$xmlRel", '-p', "$driveLetter\") }
-            )
-
-            foreach ($a in $attempts) {
-              Write-Host "DriverUpdater attempt [$($a.Name)]:"
-              Write-Host ("  {0} {1}" -f $duExe, ($a.Args -join ' '))
-
-              Push-Location $pkgRoot
-              try {
-                & $duExe @($a.Args) 2>&1 | ForEach-Object { Write-Host $_ }
-                $code = $LASTEXITCODE
-              } finally {
-                Pop-Location
-              }
-
-              Write-Host "DriverUpdater exit code: $code"
-              if ($code -eq 0) { return }
-            }
-
-            throw 'DriverUpdater failed with all argument variants.'
-          }
+          $driversDir = Join-Path $work 'drivers'
 
           $targets = @(
             @{ Name = 'boot';    Wim = (Join-Path $work 'boot.wim') },
@@ -200,7 +103,6 @@ jobs:
           foreach ($t in $targets) {
             $wim = $t.Wim
             $name = $t.Name
-
             if (-not (Test-Path $wim)) { throw "Missing WIM: $wim" }
 
             $info = (dism /Get-WimInfo /WimFile:"$wim") 2>&1 | Out-String
@@ -209,7 +111,6 @@ jobs:
             $indices = [regex]::Matches($info, 'Index\s*:\s*(\d+)') |
               ForEach-Object { [int]$_.Groups[1].Value } |
               Select-Object -Unique
-
             if (-not $indices -or $indices.Count -eq 0) { $indices = @(1) }
 
             foreach ($idx in $indices) {
@@ -236,13 +137,20 @@ jobs:
                   throw "$drive\Windows not found after subst"
                 }
 
-                $beforeInf = @(Get-ChildItem "$drive\Windows\INF" -Filter '*.inf' -ErrorAction SilentlyContinue)
-                Write-Host "INF count before: $($beforeInf.Count)"
-
-                Invoke-DriverUpdater -driveLetter $drive -pkgRoot $env:PKG_ROOT -duExe $env:DRIVER_UPDATER
-
-                $afterInf = @(Get-ChildItem "$drive\Windows\INF" -Filter '*.inf' -ErrorAction SilentlyContinue)
-                Write-Host "INF count after:  $($afterInf.Count)"
+                Write-Host "Applying drivers with DriverUpdater..."
+                # 关键：工作目录设为驱动包根目录，参数完全照搬 OfflineUpdater.cmd
+                Push-Location $driversDir
+                try {
+                  & $env:DRIVER_UPDATER -r . -d ".\definitions\Desktop\ARM64\Internal\raphael.xml" -p $drive 2>&1 |
+                    ForEach-Object { Write-Host $_ }
+                  $code = $LASTEXITCODE
+                } finally {
+                  Pop-Location
+                }
+                if ($code -ne 0) {
+                  throw "DriverUpdater failed on $name.wim index $idx with exit code $code"
+                }
+                Write-Host "DriverUpdater completed for $name.wim index $idx"
 
                 subst.exe $drive /D | Out-Null
                 $substed = $false
@@ -282,13 +190,13 @@ jobs:
             Write-Host "$($f.Name): $($f.Length) bytes, SHA256=$hash"
           }
 
-      - name: Create GitHub Release (uncompressed WIMs)
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: raphael-injected-wim-${{ github.run_number }}-${{ github.run_attempt }}
           name: Raphael Boot WIMs (Injected) ${{ github.run_number }}
           body: |
-            Drivers from `xiaomi_raphael_drivers_2.zip` injected into `boot.wim` and `oldboot.wim` using `DriverUpdater.exe` with `definitions\Desktop\ARM64\Internal\raphael.xml`.
+            Drivers from `raphael-drivers.zip` injected into `boot.wim` and `oldboot.wim` using DriverUpdater with `definitions\Desktop\ARM64\Internal\raphael.xml`.
 
             - Workflow run: ${{ github.run_number }} (attempt ${{ github.run_attempt }})
             - Commit: ${{ github.sha }}
