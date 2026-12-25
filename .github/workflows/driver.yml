@@ -1,0 +1,101 @@
+name: Inject Raphael Drivers into Boot WIMs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  inject:
+    runs-on: windows-2022
+    env:
+      DRIVER_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/xiaomi_raphael_drivers_2.zip
+      BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/boot.wim
+      OLD_BOOT_WIM_URL: https://github.com/Geeeeeker/windows_xiaomi_platforms/releases/download/raphael-drivers-2/oldboot.wim
+
+    steps:
+      - name: Download artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'work' | Out-Null
+
+          Invoke-WebRequest -Uri $env:DRIVER_URL -OutFile 'work\drivers.zip'
+          Invoke-WebRequest -Uri $env:BOOT_WIM_URL -OutFile 'work\boot.wim'
+          Invoke-WebRequest -Uri $env:OLD_BOOT_WIM_URL -OutFile 'work\oldboot.wim'
+
+          Expand-Archive -Path 'work\drivers.zip' -DestinationPath 'work\drivers' -Force
+          Write-Host 'Downloads complete.'
+          Get-ChildItem 'work' | Select-Object Name, Length
+
+      - name: Inject drivers into boot.wim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mount = 'work\mnt_boot'
+          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+
+          # 挂载第一个索引（WinPE）
+          dism /Mount-Image /ImageFile:'work\boot.wim' /Index:1 /MountDir:$mount /ReadOnly
+          if ($LASTEXITCODE -ne 0) { throw "Mount boot.wim failed: $LASTEXITCODE" }
+
+          # 使用 /ForceUnsigned 绕过签名限制；/Recurse 扫描所有 INF
+          dism /Image:$mount /Add-Driver /Driver:'work\drivers' /Recurse /ForceUnsigned
+          if ($LASTEXITCODE -ne 0) { throw "Add-Driver boot.wim failed: $LASTEXITCODE" }
+
+          dism /Unmount-Image /MountDir:$mount /Commit
+          if ($LASTEXITCODE -ne 0) { throw "Unmount boot.wim failed: $LASTEXITCODE" }
+
+          Write-Host 'boot.wim injection completed.'
+
+      - name: Inject drivers into oldboot.wim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mount = 'work\mnt_oldboot'
+          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+
+          dism /Mount-Image /ImageFile:'work\oldboot.wim' /Index:1 /MountDir:$mount /ReadOnly
+          if ($LASTEXITCODE -ne 0) { throw "Mount oldboot.wim failed: $LASTEXITCODE" }
+
+          dism /Image:$mount /Add-Driver /Driver:'work\drivers' /Recurse /ForceUnsigned
+          if ($LASTEXITCODE -ne 0) { throw "Add-Driver oldboot.wim failed: $LASTEXITCODE" }
+
+          dism /Unmount-Image /MountDir:$mount /Commit
+          if ($LASTEXITCODE -ne 0) { throw "Unmount oldboot.wim failed: $LASTEXITCODE" }
+
+          Write-Host 'oldboot.wim injection completed.'
+
+      - name: Prepare release assets (no compression)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'release' | Out-Null
+          Copy-Item 'work\boot.wim' 'release\boot.wim' -Force
+          Copy-Item 'work\oldboot.wim' 'release\oldboot.wim' -Force
+
+          # 生成校验文件
+          foreach ($f in Get-ChildItem 'release\*.wim') {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+            "$hash  $($f.Name)" | Out-File "$($f.FullName).sha256" -Encoding ascii
+          }
+
+          Get-ChildItem 'release' | Select-Object Name, Length
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: injected-wim-${{ github.run_number }}
+          name: Raphael Boot WIMs (Injected) ${{ github.run_number }}
+          body: |
+            Drivers injected into boot.wim and oldboot.wim with `/ForceUnsigned`.
+
+            - Workflow run: ${{ github.run_number }}
+            - Commit: ${{ github.sha }}
+          files: |
+            release/*.wim
+            release/*.sha256
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
