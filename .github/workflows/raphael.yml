@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: 'Device keyword, e.g. k20pro'
+        description: 'Device keyword, e.g. raphael'
         required: false
-        default: 'k20pro'
+        default: 'raphael'
       release:
         description: 'Create a GitHub Release'
         type: boolean
